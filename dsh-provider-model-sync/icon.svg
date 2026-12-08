@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="Provider model sync">
+  <defs>
+    <linearGradient id="pms-bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#1f4d55"/>
+      <stop offset="1" stop-color="#0b1d2b"/>
+    </linearGradient>
+    <linearGradient id="pms-row" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#f4fbff"/>
+      <stop offset="1" stop-color="#cfe3f1"/>
+    </linearGradient>
+    <linearGradient id="pms-hot" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#7ff0d0"/>
+      <stop offset="1" stop-color="#3fb8ff"/>
+    </linearGradient>
+  </defs>
+  <rect x="2" y="2" width="60" height="60" rx="15" fill="url(#pms-bg)"/>
+  <!-- Adopted model rows: the top one is the newly listed model, the rest are its siblings. -->
+  <rect x="13" y="14" width="30" height="7" rx="3.5" fill="url(#pms-hot)"/>
+  <rect x="13" y="25" width="24" height="6" rx="3" fill="url(#pms-row)" opacity="0.92"/>
+  <rect x="13" y="35" width="20" height="6" rx="3" fill="url(#pms-row)" opacity="0.72"/>
+  <rect x="13" y="45" width="17" height="6" rx="3" fill="url(#pms-row)" opacity="0.5"/>
+  <!-- Refresh arc: the endpoint, re-read. -->
+  <path d="M40 33a10 10 0 1 1 6.4 12.4" fill="none" stroke="#7ff0d0" stroke-width="3.4" stroke-linecap="round"/>
+  <path d="M40.4 25.6l3.4 7.9-8.2 2.6z" fill="#7ff0d0"/>
+</svg>

@@ -1,0 +1,38 @@
+# Bundle patch layer: one Host row that refreshes a route's model list from the
+# provider's own listing endpoint. `targets` names the Loader entry that owns
+# the route plus the route key inside it; everything else (base URL, deployment
+# headers, credential reference) is read from that route's own profile, so this
+# row never restates provider settings.
+#
+# Every projection switch below is also settable per target, because listing
+# shapes differ: one gateway tags `type: chat` and publishes `limit`/`modalities`,
+# another states neither and marks per-model endpoint support instead.
+- insert:
+    - id: provider-model-sync
+      name: 'dsh-provider-model-sync'
+      config:
+        # Refresh period; 0 is clamped up to 5 minutes.
+        refreshMinutes: 360
+        # Listing rows to adopt by their `type`; empty adopts every row, which is
+        # what a gateway without a `type` field needs. Endpoints that also list
+        # embedding or decision models want [ chat ].
+        includeTypes: [ chat ]
+        # Optional id allowlist, exact or `*` glob, for a route whose listing is
+        # far larger than the picker should show.
+        includeIds: []
+        # Pin each model's advertised output cap as the per-request cap.
+        includeMaxTokens: false
+        # Adopt the endpoint's reasoning-effort levels per model.
+        includeReasoningEfforts: true
+        # Drop models the endpoint no longer lists; false keeps them.
+        prune: true
+        # Honor a row's `supported_endpoints`: a route is one protocol, so a
+        # model advertised for another one cannot be served by it.
+        requireEndpoint: true
+        # Claim image input for models whose row states no modalities at all.
+        assumeImageInput: false
+        # Add your configured routes in your profile's cordis.patch.yml, e.g.:
+        # targets:
+        #   - entryId: llm-pi-ai
+        #     provider: my-provider
+        targets: []

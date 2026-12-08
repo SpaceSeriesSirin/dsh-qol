@@ -1,0 +1,54 @@
+{
+  "name": "dsh-provider-model-sync",
+  "version": "1.0.0",
+  "description": "Keep a configured LLM route's model list in step with the provider's own /models endpoint.",
+  "author": "SpaceSeriesSirin",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/SpaceSeriesSirin/dsh-qol.git",
+    "directory": "dsh-provider-model-sync"
+  },
+  "homepage": "https://github.com/SpaceSeriesSirin/dsh-qol/tree/main/dsh-provider-model-sync#readme",
+  "bugs": {
+    "url": "https://github.com/SpaceSeriesSirin/dsh-qol/issues"
+  },
+  "icon": "./icon.svg",
+  "keywords": [
+    "deepseek-harness",
+    "dsh",
+    "dsh-plugin",
+    "cordis",
+    "llm",
+    "models",
+    "provider"
+  ],
+  "type": "module",
+  "main": "index.js",
+  "exports": {
+    ".": "./index.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.js",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "icon.svg",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=22.0.0",
+    "dsh": ">=0.2.1-0 <0.3.0-0"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "license": "MIT"
+}

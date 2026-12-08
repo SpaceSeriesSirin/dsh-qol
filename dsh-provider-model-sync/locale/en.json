@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Provider model sync",
+    "description": "Adopts the model list each provider advertises at its own /models endpoint instead of a hand-written preset, so a route picks up new models on its next refresh."
+  }
+}
