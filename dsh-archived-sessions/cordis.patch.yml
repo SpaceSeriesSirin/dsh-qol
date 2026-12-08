@@ -1,0 +1,5 @@
+# Bundle patch layer: one Host row; the `dsh.client` declaration in
+# package.json loads the browser half that renders the Settings page.
+- insert:
+    - id: archived-sessions
+      name: 'dsh-archived-sessions'

@@ -1,0 +1,68 @@
+{
+  "name": "dsh-archived-sessions",
+  "version": "1.0.2",
+  "description": "View archived sessions in Settings, restore them, or delete them permanently.",
+  "author": "SpaceSeriesSirin",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/SpaceSeriesSirin/dsh-qol.git",
+    "directory": "dsh-archived-sessions"
+  },
+  "homepage": "https://github.com/SpaceSeriesSirin/dsh-qol/tree/main/dsh-archived-sessions#readme",
+  "bugs": {
+    "url": "https://github.com/SpaceSeriesSirin/dsh-qol/issues"
+  },
+  "icon": "./icon.svg",
+  "keywords": [
+    "deepseek-harness",
+    "dsh",
+    "dsh-plugin",
+    "cordis",
+    "sessions",
+    "archive",
+    "ui"
+  ],
+  "type": "module",
+  "main": "index.js",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.js",
+    "client.js",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "icon.svg",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "test": "node test/host-routes.test.mjs && node test/menu-row.test.mjs"
+  },
+  "engines": {
+    "node": ">=22.0.0",
+    "dsh": ">=0.2.1-0 <0.3.0-0"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-locale",
+        "@deepseek-ai/dsh-client-ui-settings",
+        "@deepseek-ai/dsh-api-session-controller"
+      ]
+    }
+  },
+  "license": "MIT"
+}

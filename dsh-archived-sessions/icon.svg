@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="Archived sessions">
+  <defs>
+    <linearGradient id="das-bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#2b4f78"/>
+      <stop offset="1" stop-color="#10263a"/>
+    </linearGradient>
+    <linearGradient id="das-lid" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#a9dcff"/>
+      <stop offset="1" stop-color="#4d9fdc"/>
+    </linearGradient>
+    <linearGradient id="das-box" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#f2f9ff"/>
+      <stop offset="1" stop-color="#cfe5f8"/>
+    </linearGradient>
+  </defs>
+  <rect x="2" y="2" width="60" height="60" rx="14" fill="url(#das-bg)"/>
+  <rect x="12" y="15" width="40" height="10" rx="3" fill="url(#das-lid)"/>
+  <path d="M16 27h32l-2.6 21.2a4.5 4.5 0 0 1-4.5 3.9H23.1a4.5 4.5 0 0 1-4.5-3.9z" fill="url(#das-box)"/>
+  <rect x="25" y="34" width="14" height="4" rx="2" fill="#3c739f"/>
+  <circle cx="48.5" cy="46.5" r="9.5" fill="#e5484d" stroke="#10263a" stroke-width="2.5"/>
+  <path d="M44.8 42.8l7.4 7.4M52.2 42.8l-7.4 7.4" stroke="#f6f9fc" stroke-width="2.6" stroke-linecap="round"/>
+</svg>
