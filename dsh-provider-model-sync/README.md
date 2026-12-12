@@ -18,7 +18,8 @@ dsh plugin --profile <name> add dsh-provider-model-sync
 1. 从指定 Loader 条目（默认 `llm-pi-ai`）读取目标路由的 `baseURL`、请求头和 `apiKeyEnv`。
 2. 使用同一份凭据请求 `GET {baseURL}/models`。
 3. 将返回项映射为适配器字段：`name`、`contextWindow`、`input`、`reasoningEfforts`（以及可选的 `maxTokens`）。
-4. 仅当列表有变化时，通过 `configEditor.edit` 写回 `providers.<route>.models` 并触发路由热重载。
+4. 仅当列表有变化时，通过 `configEditor.edit` 写回 `providers.<route>.models`、触发路由热重载，并广播 `llm/models-updated`，让已连接的界面重新加载模型目录。
+5. 对已配置的目标路由（且请求带有 `baseURL` 时）接管 `llm.discoverModels`，使设置页点击 **获取可用模型** 时直接查询 `{baseURL}/models`（即使 `pi-ai` 内置了同名 provider 目录，也不会退回内置列表）。
 
 ## 配置
 
@@ -63,6 +64,7 @@ dsh plugin --profile <name> add dsh-provider-model-sync
 ## 边界与行为
 
 - **只改模型列表**：仅更新 `providers.<route>.models`，不修改 `baseURL`、`api`、`headers` 或其他 provider。若拉取期间该路由被删除，本次写入会自动跳过。
+- **界面即时生效**：写回成功后广播 `llm/models-updated`。`llm-pi-ai` 路由只在 provider/显示名/重试策略变化时才重新注册适配器，仅模型列表变化时不会触发 `llm/adapters-updated`；客户端只在收到事件时重载模型目录，因此缺少这次广播时，文件与日志已更新、但已打开的模型选择器会一直停留在窗口启动时的列表。
 - **空列表保护**：过滤后结果为 0 个模型时，插件会报错并保留现有列表，不会清空路由。
 - **认证与协议**：`anthropic-messages` 路由默认发送 `x-api-key`（并补齐 `anthropic-version`），其余协议发送 `Authorization: Bearer`。若 `target.headers` 已显式指定认证头，插件不会覆盖。
 - **模态识别**：`modalities.input` 同时识别 `image` 和 `image/*`。

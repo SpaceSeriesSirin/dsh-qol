@@ -19,7 +19,11 @@
  *    same seam the Models settings page uses: it validates the new profile
  *    against the adapter's own schema, persists it in the profile patch, and
  *    lets the Loader hot-reload the route. Nothing is invented locally, and a
- *    rejected write leaves the previous list serving.
+ *    rejected write leaves the previous list serving;
+ * 5. intercept `llm.discoverModels` for configured targets when the Settings
+ *    surface interrogates an endpoint (`baseURL` present), so clicking "fetch
+ *    available models" queries `{baseURL}/models` even when `pi-ai` ships a
+ *    built-in catalog for that provider key.
  *
  * A refresh runs once shortly after mount and then every `refreshMinutes`. It
  * writes only when the materialized list actually differs, so a steady
@@ -312,51 +316,93 @@ function normalizeConfig(raw) {
   return options
 }
 
-/**
- * Synchronize one route.
- * @returns `'written'`, `'unchanged'`, or `'pending'` while the route entry is not mounted yet.
- */
-async function syncTarget(ctx, target, options, signal) {
-  if (signal?.aborted) return 'aborted'
-  const editor = ctx.configEditor
-  const entry = editor.entries().find(candidate => candidate.options.id === target.entryId)
-  // The Loader may still be composing the tree this row reads from.
-  if (entry === undefined) return 'pending'
-  const current = isRecord(entry.options.config) ? entry.options.config : {}
-  const providers = isRecord(current.providers) ? current.providers : {}
-  const profile = providers[target.provider]
-  if (!isRecord(profile)) {
-    throw new Error(`route "${target.provider}" is not configured on entry "${target.entryId}"; add it on the Models page first`)
+/** Printable ASCII without whitespace — the one character class HTTP auth headers accept. */
+const LEGAL_API_KEY = /^[\x21-\x7E]+$/
+
+/** Trim and validate one caller-supplied probe API key. */
+function usableProbeKey(raw) {
+  const value = raw.trim()
+  if (value.length === 0) {
+    throw new Error('this provider\'s API key is blank; enter it on the Models page, or clear it to probe unauthenticated')
   }
-  const baseURL = target.baseURL ?? text(profile.baseURL)
-  if (baseURL === undefined) throw new Error(`route "${target.provider}" has no baseURL to list models from`)
-  const url = `${baseURL.replace(/\/+$/, '')}/models`
+  if (!LEGAL_API_KEY.test(value)) {
+    throw new Error('this provider\'s API key contains characters no HTTP header can carry; paste the raw key only')
+  }
+  return value
+}
+
+/** Merge global defaults with one target's projection overrides. */
+function effectiveOptions(target, options) {
+  return {
+    includeTypes: target.includeTypes ?? options.includeTypes,
+    includeIds: target.includeIds ?? options.includeIds,
+    includeMaxTokens: target.includeMaxTokens ?? options.includeMaxTokens,
+    includeReasoningEfforts: target.includeReasoningEfforts ?? options.includeReasoningEfforts,
+    prune: target.prune ?? options.prune,
+    requireEndpoint: target.requireEndpoint ?? options.requireEndpoint,
+    assumeImageInput: target.assumeImageInput ?? options.assumeImageInput,
+  }
+}
+
+/** Extract listing rows from `{ data: [...] }`, `{ models: [...] }`, or `{ models: { id: {...} } }`. */
+function extractListingRows(listing, url) {
+  if (Array.isArray(listing?.data)) return listing.data
+  if (Array.isArray(listing?.models)) return listing.models
+  if (isRecord(listing?.models)) {
+    return Object.entries(listing.models)
+      .filter(([, value]) => isRecord(value))
+      .map(([id, value]) => ({ id, ...value }))
+  }
+  throw new Error(`${url} answered with no "data" array of models`)
+}
+
+/** Build request headers and resolve credentials for one target listing request. */
+async function buildListingHeaders(ctx, target, profile, api, suppliedApiKey, url) {
   const headers = new Headers()
   headers.set('accept', 'application/json')
-  for (const source of [profile.headers, target.headers]) {
+  for (const source of [profile?.headers, target.headers]) {
     if (!isRecord(source)) continue
     for (const [name, value] of Object.entries(source)) if (typeof value === 'string') headers.set(name, value)
   }
   const hasExplicitAuth = isRecord(target.headers)
     && Object.keys(target.headers).some((name) => {
       const lower = name.toLowerCase()
-      return lower === 'authorization' || lower === 'x-api-key'
+      return lower === 'authorization' || lower === 'x-api-key' || lower === 'x-goog-api-key'
     })
-  const keyRef = target.apiKeyRef ?? text(profile.apiKeyEnv)
-  if (keyRef !== undefined && !hasExplicitAuth) {
-    const apiKey = await resolveCredential(ctx, keyRef)
-    if (apiKey === undefined) {
-      throw new Error(`credential "${keyRef}" is not stored, so ${url} cannot be read`)
+  let apiKey
+  if (suppliedApiKey !== undefined) {
+    apiKey = usableProbeKey(suppliedApiKey)
+  } else if (!hasExplicitAuth) {
+    const keyRef = target.apiKeyRef ?? text(profile?.apiKeyEnv)
+    if (keyRef !== undefined) {
+      apiKey = await resolveCredential(ctx, keyRef)
+      if (apiKey === undefined) {
+        throw new Error(`credential "${keyRef}" is not stored, so ${url} cannot be read`)
+      }
     }
-    if (profile.api === 'anthropic-messages') {
+  }
+  if (apiKey !== undefined) {
+    if (api === 'anthropic-messages') {
       headers.set('x-api-key', apiKey)
       if (!headers.has('anthropic-version')) headers.set('anthropic-version', '2023-06-01')
+    } else if (api === 'google-generative-ai') {
+      headers.set('x-goog-api-key', apiKey)
     } else {
       headers.set('authorization', `Bearer ${apiKey}`)
     }
   }
-  if (signal?.aborted) return 'aborted'
-  record(`${target.provider}: listing ${url}`)
+  return headers
+}
+
+/** Fetch and parse `{baseURL}/models` for one configured target. */
+async function fetchListing(ctx, target, profile, overrides, signal, logPrefix) {
+  const baseURL = text(overrides?.baseURL) ?? target.baseURL ?? text(profile?.baseURL)
+  if (baseURL === undefined) throw new Error(`route "${target.provider}" has no baseURL to list models from`)
+  const api = text(overrides?.api) ?? text(profile?.api) ?? 'openai-completions'
+  const url = `${baseURL.replace(/\/+$/, '')}/models`
+  const headers = await buildListingHeaders(ctx, target, profile, api, overrides?.apiKey, url)
+  if (signal?.aborted) return undefined
+  record(`${target.provider}: ${logPrefix}${url}`)
   const timeoutSignal = AbortSignal.timeout(REQUEST_TIMEOUT_MS)
   const requestSignal = signal !== undefined ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal
   const response = await fetch(url, {
@@ -376,22 +422,65 @@ async function syncTarget(ctx, target, options, signal) {
   } catch (error) {
     throw new Error(`${url} did not answer with JSON (${String(error)})`)
   }
-  const rows = Array.isArray(listing?.data) ? listing.data : Array.isArray(listing?.models) ? listing.models : undefined
-  if (rows === undefined) throw new Error(`${url} answered with no "data" array of models`)
+  const rows = extractListingRows(listing, url)
   record(`${target.provider}: ${url} answered ${String(response.status)} with ${String(rows.length)} row(s)`)
+  return { url, api, rows }
+}
+
+/** Find a configured target matching a model-discovery request. */
+function findTarget(options, settingsNs, request) {
+  if (!isRecord(request)) return undefined
+  const provider = text(request.provider)
+  if (provider === undefined) return undefined
+  return options.targets.find(target => target.entryId === settingsNs && target.provider === provider)
+}
+
+/** Interrogate one configured target's `/models` endpoint for UI model discovery. */
+async function discoverTarget(ctx, target, options, request, signal) {
+  const entry = ctx.configEditor.entries().find(candidate => candidate.options.id === target.entryId)
+  const current = isRecord(entry?.options.config) ? entry.options.config : {}
+  const providers = isRecord(current.providers) ? current.providers : {}
+  const profile = isRecord(providers[target.provider]) ? providers[target.provider] : undefined
+  const fetched = await fetchListing(ctx, target, profile, request, signal, 'discovery ')
+  if (fetched === undefined) throw new Error('model discovery aborted by caller')
+  const effective = { ...effectiveOptions(target, options), prune: true }
+  const entries = modelEntries(fetched.rows, effective, [], fetched.api)
+  if (entries.length === 0) {
+    throw new Error(`${fetched.url} listed no model matching this row's filters`)
+  }
+  return entries.map(entry => ({
+    id: entry.id,
+    name: entry.name ?? entry.id,
+    ...(entry.contextWindow === undefined ? {} : { contextWindow: entry.contextWindow }),
+    ...(entry.maxTokens === undefined ? {} : { maxTokens: entry.maxTokens }),
+    ...(entry.input === undefined ? {} : { inputModalities: entry.input }),
+  }))
+}
+
+/**
+ * Synchronize one route.
+ * @returns `'written'`, `'unchanged'`, or `'pending'` while the route entry is not mounted yet.
+ */
+async function syncTarget(ctx, target, options, signal) {
+  if (signal?.aborted) return 'aborted'
+  const editor = ctx.configEditor
+  const entry = editor.entries().find(candidate => candidate.options.id === target.entryId)
+  // The Loader may still be composing the tree this row reads from.
+  if (entry === undefined) return 'pending'
+  const current = isRecord(entry.options.config) ? entry.options.config : {}
+  const providers = isRecord(current.providers) ? current.providers : {}
+  const profile = providers[target.provider]
+  if (!isRecord(profile)) {
+    throw new Error(`route "${target.provider}" is not configured on entry "${target.entryId}"; add it on the Models page first`)
+  }
+  const fetched = await fetchListing(ctx, target, profile, undefined, signal, 'listing ')
+  if (fetched === undefined) return 'aborted'
+  const { url, api, rows } = fetched
   const stored = Array.isArray(profile.models) ? profile.models : []
   // The route's own switches win over the row's, field by field, so one target
   // can adopt a listing shape the global defaults would have filtered away.
-  const effective = {
-    includeTypes: target.includeTypes ?? options.includeTypes,
-    includeIds: target.includeIds ?? options.includeIds,
-    includeMaxTokens: target.includeMaxTokens ?? options.includeMaxTokens,
-    includeReasoningEfforts: target.includeReasoningEfforts ?? options.includeReasoningEfforts,
-    prune: target.prune ?? options.prune,
-    requireEndpoint: target.requireEndpoint ?? options.requireEndpoint,
-    assumeImageInput: target.assumeImageInput ?? options.assumeImageInput,
-  }
-  const next = modelEntries(rows, effective, stored, profile.api)
+  const effective = effectiveOptions(target, options)
+  const next = modelEntries(rows, effective, stored, api)
   // An empty projection would withdraw every model from a working route; that
   // is far more likely a filter typo or an unannounced gateway change than a
   // provider that now serves nothing, so it is reported instead of applied.
@@ -412,6 +501,19 @@ async function syncTarget(ctx, target, options, signal) {
   if (!applied) {
     record(`${target.provider}: skipped write because route was removed during fetch`)
     return 'unchanged'
+  }
+  // Announce the new catalog. A pi-ai route keeps its adapter registration and
+  // its configurable-provider directory entry unchanged when only the model
+  // list moves, so the Loader apply that follows this write publishes no
+  // `llm/adapters-updated`; a client renders the model picker from a catalog it
+  // loads once and reloads only on a forwarded event. Without this emit the
+  // file, the log, and the host all show the synced list while an already-open
+  // window keeps offering the models it loaded at startup.
+  try {
+    ctx.emit('llm/models-updated', target.provider)
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error)
+    record(`${target.provider}: wrote the list but could not announce it: ${message}`)
   }
   ctx.logger.info(`provider-model-sync: ${target.provider}: ${next.length} model(s) adopted from ${url}`)
   record(`${target.provider}: adopted ${String(next.length)} model(s) from ${url}`)
@@ -515,6 +617,39 @@ export function apply(ctx, config) {
         delay = options.intervalMs
       }
     }
+    editorCtx.inject(['llm'], (llmCtx) => {
+      llmCtx.effect(() => {
+        const runtime = llmCtx.llm?.typertRemote?.service ?? llmCtx.llm
+        if (runtime === undefined || typeof runtime.discoverModels !== 'function') return undefined
+        let active = true
+        const previous = runtime.discoverModels
+        const hadOwn = Object.hasOwn(runtime, 'discoverModels')
+        const wrapped = async (settingsNs, request, signal) => {
+          if (active && isRecord(request) && text(request.baseURL) !== undefined) {
+            const matched = findTarget(options, settingsNs, request)
+            if (matched !== undefined) {
+              try {
+                return await discoverTarget(editorCtx, matched, options, request, signal)
+              } catch (error) {
+                const message = error instanceof Error ? error.message : String(error)
+                record(`${matched.provider}: discovery failed: ${message}`)
+                throw error
+              }
+            }
+          }
+          return await previous.call(runtime, settingsNs, request, signal)
+        }
+        runtime.discoverModels = wrapped
+        record('llm.discoverModels hook installed')
+        return () => {
+          active = false
+          if (runtime.discoverModels === wrapped) {
+            if (hadOwn) runtime.discoverModels = previous
+            else delete runtime.discoverModels
+          }
+        }
+      }, 'provider-model-sync: discovery override')
+    })
     editorCtx.effect(() => {
       outsideHmrTransaction(editorCtx, () => { void run() })
       return () => {
