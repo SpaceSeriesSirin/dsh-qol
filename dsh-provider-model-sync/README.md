@@ -50,6 +50,7 @@ dsh plugin --profile <name> add dsh-provider-model-sync
 | `includeMaxTokens` | `false` | 是否写入端点声明的 `maxTokens` |
 | `includeReasoningEfforts` | `true` | 是否映射端点声明的思考强度级别 |
 | `prune` | `true` | 是否移除端点不再返回的旧模型 |
+| `adoptNew` | `true` | 端点上线从未出现过的全新模型时是否自动加入（手动移除过的旧模型不会再被加回） |
 | `requireEndpoint` | `true` | 是否按路由协议过滤 `supported_endpoints` |
 | `assumeImageInput` | `false` | 当模型行未声明模态时，是否默认启用图片输入 |
 | `targets` | `[]` | 要同步的路由列表。每项必填 `provider`，可选 `entryId`、`baseURL`、`apiKeyRef`、`headers`，以及覆盖上述任意开关 |

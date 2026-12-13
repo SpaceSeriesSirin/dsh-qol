@@ -34,7 +34,7 @@
  * @module dsh-provider-model-sync
  */
 
-import { appendFileSync, statSync, writeFileSync } from 'node:fs'
+import { appendFileSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 
@@ -106,6 +106,43 @@ function record(line) {
     appendFileSync(logPath, `${new Date().toISOString()} ${line}\n`)
   } catch {
     // A status log that cannot be written must not fail the refresh it describes.
+  }
+}
+
+/** Read the full persisted seen-models state file, or an empty object on first run / error. */
+function readSyncState() {
+  const statePath = join(resolveDshHome(), 'provider-model-sync-state.json')
+  try {
+    const parsed = JSON.parse(readFileSync(statePath, 'utf8'))
+    return isRecord(parsed) && isRecord(parsed.targets) ? parsed : { version: 1, targets: {} }
+  } catch {
+    return { version: 1, targets: {} }
+  }
+}
+
+/** Return the set of model IDs previously seen from the endpoint for `targetKey`, or `undefined` if never recorded. */
+function readKnownModels(targetKey) {
+  const state = readSyncState()
+  const listed = state.targets[targetKey]
+  if (!Array.isArray(listed)) return undefined
+  return new Set(listed.filter(id => typeof id === 'string' && id.length > 0))
+}
+
+/** Persist the union of all endpoint model IDs seen for `targetKey`; never throws. */
+function saveKnownModels(targetKey, knownSet) {
+  const statePath = join(resolveDshHome(), 'provider-model-sync-state.json')
+  try {
+    const state = readSyncState()
+    const nextIds = [...knownSet]
+    const prevIds = Array.isArray(state.targets[targetKey]) ? state.targets[targetKey] : undefined
+    if (prevIds !== undefined && prevIds.length === nextIds.length && prevIds.every((id, i) => id === nextIds[i])) {
+      return
+    }
+    state.version = 1
+    state.targets[targetKey] = nextIds
+    writeFileSync(statePath, `${JSON.stringify(state, null, 2)}\n`)
+  } catch {
+    // State persistence failure must not break model synchronization.
   }
 }
 
@@ -199,14 +236,13 @@ function matchesPattern(pattern, id) {
 }
 
 /**
- * Project the listing onto model-profile entries, in endpoint order.
+ * Project the endpoint's raw listing rows onto model-profile entries, in endpoint order.
  * @param rows - the endpoint's listing rows.
  * @param options - resolved projection options.
- * @param previous - the route's stored list, appended verbatim when pruning is off.
  * @param api - the route's wire protocol, selecting the endpoint a row must serve.
- * @returns model entries ready for `providers.<route>.models`.
+ * @returns all matching model entries from the endpoint.
  */
-function modelEntries(rows, options, previous, api) {
+function projectEndpointEntries(rows, options, api) {
   const required = options.requireEndpoint ? PROTOCOL_ENDPOINTS[api] : undefined
   const entries = []
   const seen = new Set()
@@ -241,6 +277,36 @@ function modelEntries(rows, options, previous, api) {
       const efforts = reasoningEffortsOf(row)
       if (efforts !== undefined) entry.reasoningEfforts = efforts
     }
+    entries.push(entry)
+  }
+  return entries
+}
+
+/**
+ * Reconcile projected endpoint entries with the route's stored list and
+ * previously seen endpoint IDs so manually removed models stay removed.
+ * @param candidates - all matching entries from the endpoint.
+ * @param options - resolved projection options.
+ * @param previous - the route's currently stored models.
+ * @param knownIds - model IDs previously seen from the endpoint, or `undefined` on first run.
+ * @returns reconciled model entries ready for `providers.<route>.models`.
+ */
+function reconcileModels(candidates, options, previous, knownIds) {
+  const storedIds = new Set()
+  for (const entry of previous) {
+    if (!isRecord(entry)) continue
+    const id = text(entry.id)
+    if (id !== undefined) storedIds.add(id)
+  }
+  const bootstrapAll = knownIds === undefined && storedIds.size === 0
+  const entries = []
+  const seen = new Set()
+  for (const entry of candidates) {
+    const keep = bootstrapAll
+      || storedIds.has(entry.id)
+      || (knownIds !== undefined && !knownIds.has(entry.id) && options.adoptNew)
+    if (!keep) continue
+    seen.add(entry.id)
     entries.push(entry)
   }
   if (!options.prune) {
@@ -284,14 +350,14 @@ function normalizeTarget(raw) {
     if (!Array.isArray(raw.includeIds)) throw new Error(`target "${provider}" includeIds must be a list`)
     target.includeIds = raw.includeIds.filter(entry => typeof entry === 'string' && entry.length > 0)
   }
-  for (const flag of ['includeMaxTokens', 'includeReasoningEfforts', 'prune', 'requireEndpoint', 'assumeImageInput']) {
+  for (const flag of ['includeMaxTokens', 'includeReasoningEfforts', 'prune', 'adoptNew', 'requireEndpoint', 'assumeImageInput']) {
     if (raw[flag] !== undefined) target[flag] = raw[flag] === true
   }
   return target
 }
 
 /** Validate the row's config once, at activation. */
-function normalizeConfig(raw) {
+export function normalizeConfig(raw) {
   const source = isRecord(raw) ? raw : {}
   const minutes = nonNegativeInt(source.refreshMinutes) ?? DEFAULT_REFRESH_MINUTES
   const includeTypes = Array.isArray(source.includeTypes)
@@ -306,6 +372,7 @@ function normalizeConfig(raw) {
     includeMaxTokens: source.includeMaxTokens === true,
     includeReasoningEfforts: source.includeReasoningEfforts !== false,
     prune: source.prune !== false,
+    adoptNew: source.adoptNew !== false,
     requireEndpoint: source.requireEndpoint !== false,
     assumeImageInput: source.assumeImageInput === true,
     targets: [],
@@ -339,6 +406,7 @@ function effectiveOptions(target, options) {
     includeMaxTokens: target.includeMaxTokens ?? options.includeMaxTokens,
     includeReasoningEfforts: target.includeReasoningEfforts ?? options.includeReasoningEfforts,
     prune: target.prune ?? options.prune,
+    adoptNew: target.adoptNew ?? options.adoptNew,
     requireEndpoint: target.requireEndpoint ?? options.requireEndpoint,
     assumeImageInput: target.assumeImageInput ?? options.assumeImageInput,
   }
@@ -436,7 +504,7 @@ function findTarget(options, settingsNs, request) {
 }
 
 /** Interrogate one configured target's `/models` endpoint for UI model discovery. */
-async function discoverTarget(ctx, target, options, request, signal) {
+export async function discoverTarget(ctx, target, options, request, signal) {
   const entry = ctx.configEditor.entries().find(candidate => candidate.options.id === target.entryId)
   const current = isRecord(entry?.options.config) ? entry.options.config : {}
   const providers = isRecord(current.providers) ? current.providers : {}
@@ -444,7 +512,7 @@ async function discoverTarget(ctx, target, options, request, signal) {
   const fetched = await fetchListing(ctx, target, profile, request, signal, 'discovery ')
   if (fetched === undefined) throw new Error('model discovery aborted by caller')
   const effective = { ...effectiveOptions(target, options), prune: true }
-  const entries = modelEntries(fetched.rows, effective, [], fetched.api)
+  const entries = projectEndpointEntries(fetched.rows, effective, fetched.api)
   if (entries.length === 0) {
     throw new Error(`${fetched.url} listed no model matching this row's filters`)
   }
@@ -461,7 +529,7 @@ async function discoverTarget(ctx, target, options, request, signal) {
  * Synchronize one route.
  * @returns `'written'`, `'unchanged'`, or `'pending'` while the route entry is not mounted yet.
  */
-async function syncTarget(ctx, target, options, signal) {
+export async function syncTarget(ctx, target, options, signal) {
   if (signal?.aborted) return 'aborted'
   const editor = ctx.configEditor
   const entry = editor.entries().find(candidate => candidate.options.id === target.entryId)
@@ -480,11 +548,21 @@ async function syncTarget(ctx, target, options, signal) {
   // The route's own switches win over the row's, field by field, so one target
   // can adopt a listing shape the global defaults would have filtered away.
   const effective = effectiveOptions(target, options)
-  const next = modelEntries(rows, effective, stored, api)
+  const candidates = projectEndpointEntries(rows, effective, api)
+  if (candidates.length === 0) throw new Error(`${url} listed no model matching this row's filters; the stored list is left alone`)
+  const targetKey = `${target.entryId}/${target.provider}`
+  const knownIds = readKnownModels(targetKey)
+  const next = reconcileModels(candidates, effective, stored, knownIds)
+  const mergedKnown = new Set(knownIds ?? [])
+  for (const candidate of candidates) mergedKnown.add(candidate.id)
+  saveKnownModels(targetKey, mergedKnown)
   // An empty projection would withdraw every model from a working route; that
   // is far more likely a filter typo or an unannounced gateway change than a
   // provider that now serves nothing, so it is reported instead of applied.
-  if (next.length === 0) throw new Error(`${url} listed no model matching this row's filters; the stored list is left alone`)
+  if (next.length === 0) {
+    if (stored.length === 0) return 'unchanged'
+    throw new Error(`${url} listed no model matching this row's filters; the stored list is left alone`)
+  }
   if (canonical(next) === canonical(stored)) {
     record(`${target.provider}: ${String(next.length)} model(s) already current`)
     return 'unchanged'

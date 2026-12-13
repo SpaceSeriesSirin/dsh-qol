@@ -26,6 +26,9 @@
         includeReasoningEfforts: true
         # Drop models the endpoint no longer lists; false keeps them.
         prune: true
+        # Automatically add genuinely new models the endpoint has never listed before;
+        # models you manually removed from the route stay removed either way.
+        adoptNew: true
         # Honor a row's `supported_endpoints`: a route is one protocol, so a
         # model advertised for another one cannot be served by it.
         requireEndpoint: true

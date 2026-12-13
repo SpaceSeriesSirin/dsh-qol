@@ -1,6 +1,6 @@
 {
   "name": "dsh-provider-model-sync",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "description": "Keep a configured LLM route's model list in step with the provider's own /models endpoint.",
   "author": "SpaceSeriesSirin",
   "repository": {
@@ -50,5 +50,8 @@
       "patch": "./cordis.patch.yml"
     }
   },
-  "license": "MIT"
+  "license": "MIT",
+  "scripts": {
+    "test": "node test/sync-curation.test.mjs"
+  }
 }
