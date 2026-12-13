@@ -465,6 +465,21 @@ async function removeProjectionCache(home, sessionId) {
 }
 
 /**
+ * Announce a removed Session to Client listeners. Cordis 4 executes every
+ * listener and throws an aggregated error if any fails; isolating that error
+ * keeps durable cleanup and reconcile from aborting mid-flight.
+ * @param {import('@deepseek-ai/cordis').Context} ctx - Host plugin context.
+ * @param {string} sessionId - removed Session id.
+ */
+function emitSessionRemoved(ctx, sessionId) {
+  try {
+    ctx.emit('api-session/removed', sessionId)
+  } catch (error) {
+    ctx.logger?.warn?.(`archived-sessions: failed to announce removal of "${sessionId}": ${String(error)}`)
+  }
+}
+
+/**
  * Permanently delete one Session and retain its archive id as a tombstone.
  * Archiving happens before the first unlink, including for an unarchived
  * descendant, so a failure leaves a recoverable hidden Session. Registry
@@ -519,11 +534,11 @@ async function deleteArchivedSession(ctx, sessionId, deleted) {
     }
     await registry.unpinSession(sessionId)
 
-    ctx.emit('api-session/removed', sessionId)
+    emitSessionRemoved(ctx, sessionId)
     return { sessionId, bytes, removed: removed.length, resident: live }
   } catch (error) {
     if (touchedDisk) {
-      ctx.emit('api-session/removed', sessionId)
+      emitSessionRemoved(ctx, sessionId)
     } else if (!hadTombstone) {
       deleted.delete(sessionId)
     }
@@ -580,7 +595,7 @@ async function expandDescendants(ctx, rootIds, includeDescendants) {
 async function reconcileMissingArchive(ctx, sessionId, deleted) {
   const live = isLive(ctx, sessionId)
   if (live) deleted.add(sessionId)
-  ctx.emit('api-session/removed', sessionId)
+  emitSessionRemoved(ctx, sessionId)
   if (!live && !deleted.has(sessionId)) {
     await ctx.get('workspaceRegistry').unarchiveSession(sessionId)
   }
