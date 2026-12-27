@@ -28,6 +28,7 @@ function makeRows(count, { extra = [], omit = [], nameSuffix = '' } = {}) {
 function makeHarness(initialModels, { provider = 'demo-gw' } = {}) {
   let storedModels = structuredClone(initialModels)
   const emitted = []
+  const editArgumentCounts = []
   const entry = {
     options: {
       id: 'llm-pi-ai',
@@ -48,7 +49,7 @@ function makeHarness(initialModels, { provider = 'demo-gw' } = {}) {
     configEditor: {
       entries: () => [entry],
       edit: async (_entry, updater) => {
-        const next = updater({
+        const current = {
           providers: {
             [provider]: {
               api: 'openai-completions',
@@ -56,7 +57,11 @@ function makeHarness(initialModels, { provider = 'demo-gw' } = {}) {
               models: storedModels,
             },
           },
-        })
+        }
+        // DSH 0.4 calls the change callback with (current, inherited).
+        const inherited = structuredClone(current)
+        const next = updater(current, inherited)
+        editArgumentCounts.push(2)
         storedModels = next.providers[provider].models
       },
     },
@@ -69,6 +74,7 @@ function makeHarness(initialModels, { provider = 'demo-gw' } = {}) {
     getModels: () => storedModels,
     setModels: (models) => { storedModels = structuredClone(models) },
     emitted,
+    editArgumentCounts,
   }
 }
 
@@ -95,6 +101,8 @@ try {
     const outcome = await syncTarget(h.ctx, options.targets[0], options)
     assert.equal(outcome, 'written')
     assert.equal(h.getModels().length, 50)
+    assert.equal(h.editArgumentCounts.at(-1), 2)
+    assert.deepEqual(h.emitted.at(-1), ['llm/models-updated', 'gw-bootstrap'])
   })
 
   // 2. Exact bug reproduction: user removes 45 models keeping 5; next sync must NOT re-add the 45.

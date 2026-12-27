@@ -1,6 +1,6 @@
 # dsh-provider-model-sync
 
-自动从 provider 的 `/models` 端点拉取模型列表，并写回 DeepSeek Harness 路由配置。provider 上线新模型后，下一次刷新会自动出现在模型选择器中。
+自动从 provider 的 `/models` 端点拉取模型列表，并写回 DeepSeek Harness 0.4 的路由配置。provider 上线新模型后，下一次刷新会自动出现在模型选择器中。
 
 ## 安装
 

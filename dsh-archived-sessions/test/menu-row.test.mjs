@@ -311,6 +311,43 @@ sectionTree = renderSection()
 check('summary removal refreshes status once', fetchCalls.length === 1 && String(fetchCalls[0]?.url).endsWith('/plugin-archived-sessions/api/status'), fetchCalls.map((call) => call.url))
 check('externally deleted row disappears from the open Settings page', !textOf(sectionTree).includes('session-external') && !textOf(sectionTree).includes('外部删除记录'), textOf(sectionTree))
 
+// --- Settings: descendant confirmation follows DSH 0.4 deletion origins ------
+resetMount()
+workspaceState.archivedSessionIds = ['session-root']
+workspaceState.items = [{ workspaceId: 'w1', path: '/project', title: 'Project', sessionIds: ['session-root'] }]
+sessionState.byId = {
+  'session-root': { id: 'session-root', displayTitle: '根会话', running: false, updatedAt: 4 },
+  'session-sub': { id: 'session-sub', parentId: 'session-root', origin: 'subagent', displayTitle: '子代理', running: false, updatedAt: 3 },
+  'session-side': { id: 'session-side', parentId: 'session-root', origin: 'side', displayTitle: '侧边对话', running: false, updatedAt: 2 },
+  'session-fork': { id: 'session-fork', parentId: 'session-root', origin: 'fork', displayTitle: '普通分叉', running: false, updatedAt: 1 },
+}
+fetchCalls.length = 0
+fetchReply = { ok: true, value: { entries: [{ sessionId: 'session-root', present: true, live: false, running: false }] } }
+sectionTree = renderSection()
+await new Promise((resolve) => setTimeout(resolve, 20))
+sectionTree = renderSection()
+function findButtonsByText(node, needle) {
+  const matches = []
+  const visit = (current) => {
+    if (current === null || current === undefined || typeof current !== 'object') return
+    if (Array.isArray(current)) { for (const child of current) visit(child); return }
+    if (current.type === 'button' && textOf(current).includes(needle)) matches.push(current)
+    for (const child of current.props?.children ?? []) visit(child)
+  }
+  visit(node)
+  return matches
+}
+const rowDelete = findButtonsByText(sectionTree, '彻底删除')[0]
+check('archived row exposes permanent-delete action', rowDelete !== undefined)
+rowDelete.props.onClick()
+sectionTree = renderSection()
+const confirmDelete = findButtonsByText(sectionTree, '确认彻底删除')[0]
+check('confirmation counts subagent and side-conversation children only', textOf(sectionTree).includes('同时删除这些会话的 2 个派生会话（子代理与侧边对话）'), textOf(sectionTree))
+confirmDelete.props.onClick()
+await new Promise((resolve) => setTimeout(resolve, 20))
+const settingsDeleteCall = fetchCalls.find((call) => String(call.url).endsWith('/plugin-archived-sessions/api/delete'))
+check('settings confirmation posts only the selected root ids', JSON.stringify(settingsDeleteCall?.body) === JSON.stringify({ sessionIds: ['session-root'], includeDescendants: true }), settingsDeleteCall?.body)
+
 // --- reconnect: refresh first, then replay removals ------------------------
 operations.length = 0
 fetchCalls.length = 0

@@ -1,6 +1,6 @@
 # dsh-qol
 
-DeepSeek Harness 的实用增强插件合集。
+DeepSeek Harness 0.4 的实用增强插件合集（当前适配 `0.4.0-rc.1`，要求 `>=0.4.0-rc.1 <0.5.0-0`）。
 
 ## 插件列表
 

@@ -37,7 +37,7 @@
 
 import { readdir, rm, stat } from 'node:fs/promises'
 import { homedir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 
 /** Browser API path prefix owned by this bundle (one `prefix` webServer route). */
 export const API_PREFIX = '/plugin-archived-sessions/api'
@@ -390,7 +390,7 @@ async function flushSession(ctx, sessionId) {
  * @returns {Promise<string[]>} absolute Session directories on disk.
  */
 async function findSessionDirectories(sessionsRoot, sessionId) {
-  const segment = encodeSegment(sessionId)
+  const segments = new Set([sessionId, encodeSegment(sessionId)])
   let entries
   try {
     entries = await readdir(sessionsRoot, { withFileTypes: true })
@@ -400,24 +400,117 @@ async function findSessionDirectories(sessionsRoot, sessionId) {
   const matches = []
   for (const entry of entries) {
     if (!entry.isDirectory()) continue
-    const candidate = join(sessionsRoot, entry.name, segment)
-    try {
-      if ((await stat(candidate)).isDirectory()) matches.push(candidate)
-    } catch {
-      /* A project directory that does not own this Session. */
+    for (const segment of segments) {
+      const candidate = join(sessionsRoot, entry.name, segment)
+      if (matches.includes(candidate)) continue
+      try {
+        if ((await stat(candidate)).isDirectory()) matches.push(candidate)
+      } catch {
+        /* A project directory that does not own this Session. */
+      }
     }
   }
   return matches
 }
 
 /**
- * Whether the durable Session log still exists on disk.
+ * The Host session-persistence service when this composition mounts one.
+ * @param {import('@deepseek-ai/cordis').Context} ctx - Host plugin context.
+ * @returns {{ stat: Function, list?: Function } | undefined} persistence service face.
+ */
+function persistenceOf(ctx) {
+  const persistence = ctx.get('sessionPersistence')
+  return typeof persistence?.stat === 'function' ? persistence : undefined
+}
+
+/**
+ * Whether the durable Session log still exists on disk. Live Sessions are
+ * checked separately so a resident memory remnant is not mistaken for disk.
+ * @param {import('@deepseek-ai/cordis').Context} ctx - Host plugin context.
+ * @param {string} sessionId - Session id.
+ * @returns {Promise<boolean>} true when Session storage exists on disk.
+ */
+async function sessionLogPresent(ctx, sessionId) {
+  const persistence = persistenceOf(ctx)
+  if (persistence !== undefined) return (await persistence.stat(sessionId)) !== undefined
+  return (await findSessionDirectories(join(resolveDshHome(), 'sessions'), sessionId)).length > 0
+}
+
+/**
+ * Whether one resolved directory is a Session leaf below `$DSH_HOME/sessions`,
+ * never the sessions root or a project directory itself.
+ * @param {string} home - resolved Harness home.
+ * @param {string} directory - absolute candidate directory.
+ * @returns {boolean} safe Session directory candidate.
+ */
+function isSessionDirectory(home, directory) {
+  const root = resolve(home, 'sessions')
+  const rel = relative(root, resolve(directory))
+  if (rel === '' || rel.startsWith('..') || isAbsolute(rel)) return false
+  return rel.split(sep).filter(Boolean).length >= 2
+}
+
+/**
+ * Locate everything the plugin may remove for one Session: the session log
+ * directory reported by session persistence, plus any directory the fallback
+ * layout scan finds. Projection cache is tracked separately because the
+ * official DSH 0.4 deletion API removes session history and workspace state,
+ * while this plugin clears the cache record afterwards.
+ * @param {import('@deepseek-ai/cordis').Context} ctx - Host plugin context.
  * @param {string} home - resolved Harness home.
  * @param {string} sessionId - Session id.
- * @returns {Promise<boolean>} true when a Session directory exists.
+ * @returns {Promise<{ directories: string[], cachePath: string, cachePresent: boolean, bytes: number }>} storage plan.
  */
-async function sessionLogPresent(home, sessionId) {
-  return (await findSessionDirectories(join(home, 'sessions'), sessionId)).length > 0
+async function planSessionStorage(ctx, home, sessionId) {
+  const directories = new Set()
+  const persistence = persistenceOf(ctx)
+  if (persistence !== undefined) {
+    try {
+      const snapshot = await persistence.stat(sessionId)
+      const location = snapshot?.location
+      if (location?.kind === 'jsonl' && typeof location.path === 'string') {
+        const directory = resolve(dirname(location.path))
+        if (isSessionDirectory(home, directory)) directories.add(directory)
+      }
+    } catch (error) {
+      ctx.logger.warn(`archived-sessions: could not inspect persistence for "${sessionId}": ${String(error)}`)
+    }
+  }
+  for (const directory of await findSessionDirectories(join(home, 'sessions'), sessionId)) {
+    directories.add(directory)
+  }
+  let bytes = 0
+  for (const directory of directories) bytes += await pathBytes(directory)
+  const cachePath = join(home, 'storages', 'session_projcache', 'sessions', `${sessionId}.json`)
+  let cachePresent = false
+  try {
+    const info = await stat(cachePath)
+    if (info.isFile()) {
+      cachePresent = true
+      bytes += info.size
+    }
+  } catch {
+    /* No projection cache record for this Session. */
+  }
+  return { directories: [...directories], cachePath, cachePresent, bytes }
+}
+
+/**
+ * Remove the Session leaf directories and projection cache described by a plan.
+ * @param {{ directories: string[], cachePath: string, cachePresent: boolean, bytes: number }} plan - storage plan.
+ * @returns {Promise<{ bytes: number, removed: number }>} freed bytes and removed path count.
+ */
+async function removeSessionStorage(plan) {
+  let removed = 0
+  for (const directory of plan.directories) {
+    await rm(directory, { recursive: true, force: true })
+    removed += 1
+  }
+  if (plan.cachePresent) {
+    await rm(plan.cachePath, { force: true })
+    removed += 1
+  }
+  return { bytes: plan.bytes, removed }
 }
 
 /**
@@ -480,110 +573,162 @@ function emitSessionRemoved(ctx, sessionId) {
 }
 
 /**
- * Permanently delete one Session and retain its archive id as a tombstone.
- * Archiving happens before the first unlink, including for an unarchived
- * descendant, so a failure leaves a recoverable hidden Session. Registry
- * cleanup drops Workspace accounting and the pin but deliberately keeps the
- * archive id: detaching and unarchiving together would make any Client-cached
- * or Host-resident summary visible again under Ungrouped.
- * The existing Client removal event drops ordinary cached rows immediately.
- * The tombstone also makes `agent/pre-step` refuse a resident memory remnant.
+ * Collect the canonical deletion set rooted at `rootId`: the root followed by
+ * durable `subagent` and `side` descendants. Ordinary forks and `rewind`
+ * children are excluded, matching DSH 0.4's WorkspaceRegistry.deleteSession.
  * @param {import('@deepseek-ai/cordis').Context} ctx - Host plugin context.
- * @param {string} sessionId - validated archived Session id.
- * @param {Set<string>} deleted - process-local deletion tombstones.
- * @returns {Promise<{ sessionId: string, bytes: number, removed: number, resident: boolean }>} outcome.
+ * @param {string} rootId - validated root Session id.
+ * @returns {Promise<string[]>} root first, then descendants in breadth-first order.
  */
-async function deleteArchivedSession(ctx, sessionId, deleted) {
-  const registry = ctx.get('workspaceRegistry')
-  if (registry === undefined) throw new ApiError(503, 'unavailable', 'the workspace registry is unavailable in this Host')
-  if (!registry.archivedSessionIds.some((id) => String(id) === sessionId)) {
-    await registry.archiveSession(sessionId, { stopActivity: true })
+async function collectDeletionIds(ctx, rootId) {
+  const headers = new Map()
+  const sessions = ctx.get('sessions')
+  if (typeof sessions?.list === 'function') {
+    try {
+      for (const session of sessions.list()) {
+        const header = session?.header
+        if (header?.id !== undefined) headers.set(String(header.id), header)
+      }
+    } catch (error) {
+      ctx.logger.warn(`archived-sessions: could not list live sessions: ${String(error)}`)
+    }
   }
+  const persistence = persistenceOf(ctx)
+  let listed = false
+  if (typeof persistence?.list === 'function') {
+    try {
+      for (const snapshot of await persistence.list()) {
+        const header = snapshot?.header
+        if (header?.id !== undefined) headers.set(String(header.id), header)
+      }
+      listed = true
+    } catch (error) {
+      ctx.logger.warn(`archived-sessions: could not list persisted sessions: ${String(error)}`)
+    }
+  }
+  const children = new Map()
+  for (const header of headers.values()) {
+    if (header.parentSession === undefined) continue
+    if (header.origin !== 'subagent' && header.origin !== 'side') continue
+    const parentId = String(header.parentSession)
+    const siblings = children.get(parentId) ?? []
+    siblings.push(String(header.id))
+    children.set(parentId, siblings)
+  }
+  if (!listed && typeof ctx.get('subagents')?.listDescendants === 'function') {
+    try {
+      for (const entry of await ctx.get('subagents').listDescendants(rootId)) {
+        if (entry?.kind !== 'child') continue
+        const parentId = String(entry.parentId ?? rootId)
+        const siblings = children.get(parentId) ?? []
+        const childId = String(entry.id)
+        if (!siblings.includes(childId)) siblings.push(childId)
+        children.set(parentId, siblings)
+      }
+    } catch (error) {
+      ctx.logger.warn(`archived-sessions: could not list subagent descendants: ${String(error)}`)
+    }
+  }
+  const collected = [rootId]
+  const seen = new Set(collected)
+  for (let index = 0; index < collected.length; index += 1) {
+    for (const childId of children.get(collected[index]) ?? []) {
+      if (seen.has(childId)) continue
+      seen.add(childId)
+      collected.push(childId)
+    }
+  }
+  return collected
+}
 
-  // Gate the resident remnant before quiesce/unlink so no concurrent turn or
-  // built-in restore can slip in mid-deletion; roll back only if nothing was
-  // removed from disk yet.
-  const hadTombstone = deleted.has(sessionId)
-  deleted.add(sessionId)
-  let touchedDisk = false
+/**
+ * Delete a cold Session through DSH 0.4's WorkspaceRegistry.deleteSession, which
+ * also removes its subagent/side descendants, durable locks, accounting and
+ * archive state. Projection cache cleanup and the Client catalog notification
+ * remain this plugin's responsibility because the built-in API owns persistence
+ * and Workspace state, not the browser-facing projection and event stream.
+ * @param {import('@deepseek-ai/cordis').Context} ctx - Host plugin context.
+ * @param {any} registry - Host workspace registry.
+ * @param {string} rootId - validated root Session id.
+ * @param {string[]} expectedIds - root plus collected descendants.
+ * @returns {Promise<Record<string, unknown>[]>} per-Session outcomes.
+ */
+async function deleteUsingRegistry(ctx, registry, rootId, expectedIds) {
+  const home = resolveDshHome()
+  const plans = new Map()
+  for (const id of expectedIds) plans.set(id, await planSessionStorage(ctx, home, id))
+  const returned = await registry.deleteSession(rootId)
+  const removedIds = Array.isArray(returned) && returned.length > 0 ? returned.map(String) : expectedIds
+  const results = []
+  for (const id of removedIds) {
+    const plan = plans.get(id)
+    const cache = await removeProjectionCache(home, id)
+    const removedCount = (plan?.directories.length ?? 0) + (cache.removed ? 1 : 0)
+    emitSessionRemoved(ctx, id)
+    results.push({ sessionId: id, ok: true, bytes: plan?.bytes ?? 0, removed: removedCount, resident: false })
+  }
+  return results
+}
+
+/**
+ * Delete Sessions that cannot go through WorkspaceRegistry.deleteSession:
+ * a resident root still owns its JSONL writer until process restart, and the
+ * Settings dialog can explicitly exclude descendants. This path archives first,
+ * gates resident remnants with process-local tombstones, cancels and flushes
+ * live Agents, removes modern storage directories plus projection caches,
+ * detaches workspace accounting/pins, and broadcasts api-session/removed.
+ * @param {import('@deepseek-ai/cordis').Context} ctx - Host plugin context.
+ * @param {any} registry - Host workspace registry.
+ * @param {string} rootId - validated root Session id.
+ * @param {string[]} ids - Sessions to remove (root first).
+ * @param {Set<string>} deleted - process-local deletion tombstones.
+ * @returns {Promise<Record<string, unknown>[]>} per-Session outcomes.
+ */
+async function deleteManually(ctx, registry, rootId, ids, deleted) {
+  const uniqueIds = [...new Set(ids)]
+  for (const id of uniqueIds) {
+    if (!registry.archivedSessionIds.some((rawId) => String(rawId) === id)) {
+      await registry.archiveSession(id, { stopActivity: true })
+    }
+  }
+  const live = new Map(uniqueIds.map((id) => [id, isLive(ctx, id)]))
+  const keepTombstones = [...live.values()].some(Boolean)
+  const newTombstones = []
+  if (keepTombstones) {
+    for (const id of uniqueIds) {
+      if (deleted.has(id)) continue
+      deleted.add(id)
+      newTombstones.push(id)
+    }
+  }
+  const home = resolveDshHome()
+  const touchedIds = new Set()
   try {
-    const live = isLive(ctx, sessionId)
-    if (live) {
-      await quiesceAgent(ctx, sessionId)
-      await flushSession(ctx, sessionId)
+    for (const id of uniqueIds) {
+      if (!live.get(id)) continue
+      await quiesceAgent(ctx, id)
+      await flushSession(ctx, id)
     }
-
-    const home = resolveDshHome()
-    const removed = []
-    let bytes = 0
-    for (const directory of await findSessionDirectories(join(home, 'sessions'), sessionId)) {
-      bytes += await pathBytes(directory)
-      await rm(directory, { recursive: true, force: true })
-      touchedDisk = true
-      removed.push(directory)
+    const results = []
+    for (const id of uniqueIds) {
+      const plan = await planSessionStorage(ctx, home, id)
+      const { bytes, removed } = await removeSessionStorage(plan)
+      if (removed > 0) touchedIds.add(id)
+      for (const workspace of registry.list()) await workspace.detachSession(id)
+      await registry.unpinSession(id)
+      if (!keepTombstones) await registry.unarchiveSession(id)
+      emitSessionRemoved(ctx, id)
+      results.push({ sessionId: id, ok: true, bytes, removed, resident: live.get(id) === true })
     }
-    const cache = await removeProjectionCache(home, sessionId)
-    if (cache.removed) {
-      bytes += cache.bytes
-      touchedDisk = true
-      removed.push(cache.path)
-    }
-
-    for (const workspace of registry.list()) {
-      await workspace.detachSession(sessionId)
-    }
-    await registry.unpinSession(sessionId)
-
-    emitSessionRemoved(ctx, sessionId)
-    return { sessionId, bytes, removed: removed.length, resident: live }
+    return results
   } catch (error) {
-    if (touchedDisk) {
-      emitSessionRemoved(ctx, sessionId)
-    } else if (!hadTombstone) {
-      deleted.delete(sessionId)
+    for (const id of touchedIds) emitSessionRemoved(ctx, id)
+    if (keepTombstones) {
+      for (const id of newTombstones) if (!touchedIds.has(id)) deleted.delete(id)
     }
     throw error
   }
 }
-
-/**
- * Expand the requested archived roots with their durable subagent descendants
- * when asked. Descendants are returned separately from the roots so the
- * validation boundary for deletion stays explicit.
- * @param {import('@deepseek-ai/cordis').Context} ctx - Host plugin context.
- * @param {string[]} rootIds - validated archived root ids.
- * @param {boolean} includeDescendants - whether the caller asked for children.
- * @returns {Promise<{ descendants: string[], warnings: { id: string, message: string }[] }>} expansion.
- */
-async function expandDescendants(ctx, rootIds, includeDescendants) {
-  const descendants = []
-  const warnings = []
-  if (!includeDescendants) return { descendants, warnings }
-  const subagents = ctx.get('subagents')
-  if (typeof subagents?.listDescendants !== 'function') {
-    warnings.push({ id: '', message: 'this Host cannot list subagent descendants; only the selected Sessions will be deleted' })
-    return { descendants, warnings }
-  }
-  const seen = new Set(rootIds)
-  for (const id of rootIds) {
-    let entries
-    try {
-      entries = await subagents.listDescendants(id)
-    } catch (error) {
-      warnings.push({ id, message: `descendant discovery failed: ${error instanceof Error ? error.message : String(error)}` })
-      continue
-    }
-    for (const entry of entries) {
-      if (entry?.kind !== 'child') continue
-      const childId = String(entry.id)
-      if (seen.has(childId)) continue
-      seen.add(childId)
-      descendants.push(childId)
-    }
-  }
-  return { descendants, warnings }
-}
-
 /**
  * Reconcile one archive record whose log is gone. Live and previously deleted
  * ids keep their tombstone; other stale ids are unarchived after cache removal.
@@ -612,11 +757,16 @@ async function reconcileMissingArchive(ctx, sessionId, deleted) {
 async function reconcileArchivedSessions(ctx, deleted) {
   const registry = ctx.get('workspaceRegistry')
   if (registry === undefined) return 0
-  const home = resolveDshHome()
   let cleaned = 0
   for (const rawId of [...registry.archivedSessionIds]) {
     const sessionId = String(rawId)
-    if (await sessionLogPresent(home, sessionId)) continue
+    let present = true
+    try {
+      present = await sessionLogPresent(ctx, sessionId)
+    } catch (error) {
+      ctx.logger.warn(`archived-sessions: could not check archived Session "${sessionId}": ${String(error)}`)
+    }
+    if (present) continue
     try {
       await reconcileMissingArchive(ctx, sessionId, deleted)
       cleaned += 1
@@ -650,11 +800,18 @@ function handlePing(ctx) {
 async function handleStatus(ctx, deleted) {
   const registry = ctx.get('workspaceRegistry')
   if (registry === undefined) throw new ApiError(503, 'unavailable', 'the workspace registry is unavailable in this Host')
-  const home = resolveDshHome()
   const entries = []
   for (const rawId of [...registry.archivedSessionIds]) {
     const sessionId = String(rawId)
-    if (await sessionLogPresent(home, sessionId)) {
+    let present
+    try {
+      present = await sessionLogPresent(ctx, sessionId)
+    } catch (error) {
+      ctx.logger.warn(`archived-sessions: could not check archived Session "${sessionId}": ${String(error)}`)
+      entries.push({ sessionId, present: true, live: isLive(ctx, sessionId), running: isAgentRunning(ctx, sessionId) })
+      continue
+    }
+    if (present) {
       entries.push({
         sessionId,
         present: true,
@@ -684,14 +841,14 @@ async function handleStatus(ctx, deleted) {
  * @param {Record<string, unknown>} body - the request body.
  * @returns {Promise<Record<string, unknown>>} the restored id.
  */
-async function handleUnarchive(ctx, body) {
+async function handleUnarchive(ctx, body, deleted) {
   const registry = ctx.get('workspaceRegistry')
   if (registry === undefined) throw new ApiError(503, 'unavailable', 'the workspace registry is unavailable in this Host')
   const sessionId = requireSessionId(body.sessionId)
-  if (!registry.archivedSessionIds.includes(sessionId)) {
+  if (!registry.archivedSessionIds.some((rawId) => String(rawId) === sessionId)) {
     throw new ApiError(409, 'not-archived', `Session ${sessionId} is not archived`)
   }
-  if (!(await sessionLogPresent(resolveDshHome(), sessionId))) {
+  if (deleted.has(sessionId) || !(await sessionLogPresent(ctx, sessionId))) {
     throw new ApiError(409, 'deleted', `Session ${sessionId} was deleted permanently and cannot be restored`)
   }
   await registry.unarchiveSession(sessionId)
@@ -715,26 +872,45 @@ async function handleDelete(ctx, body, deleted) {
   if (registry === undefined) throw new ApiError(503, 'unavailable', 'the workspace registry is unavailable in this Host')
   const rootIds = requireSessionIds(body.sessionIds)
   const allowUnarchived = body.allowUnarchived === true
+  const includeDescendants = body.includeDescendants === true
   const archived = new Set(registry.archivedSessionIds.map(String))
   const rejected = rootIds.filter((id) => !archived.has(id))
   if (rejected.length > 0 && !allowUnarchived) {
     throw new ApiError(409, 'not-archived', `refusing to delete Sessions that are not archived: ${rejected.join(', ')}`)
   }
-  const { descendants, warnings } = await expandDescendants(ctx, rootIds, body.includeDescendants === true)
   const results = []
-  for (const sessionId of [...descendants, ...rootIds]) {
+  for (const rootId of rootIds) {
     try {
-      results.push({ ok: true, ...await deleteArchivedSession(ctx, sessionId, deleted) })
+      if (!registry.archivedSessionIds.some((rawId) => String(rawId) === rootId)) {
+        await registry.archiveSession(rootId, { stopActivity: true })
+      }
+      const ids = includeDescendants ? await collectDeletionIds(ctx, rootId) : [rootId]
+      const useRegistryDelete = includeDescendants
+        && !isLive(ctx, rootId)
+        && typeof registry.deleteSession === 'function'
+      if (!useRegistryDelete) {
+        results.push(...await deleteManually(ctx, registry, rootId, ids, deleted))
+        continue
+      }
+      try {
+        results.push(...await deleteUsingRegistry(ctx, registry, rootId, ids))
+      } catch (error) {
+        if (error instanceof Error && error.name === 'SessionAlreadyOwnedError') {
+          results.push(...await deleteManually(ctx, registry, rootId, ids, deleted))
+        } else {
+          throw error
+        }
+      }
     } catch (error) {
       results.push({
-        sessionId,
+        sessionId: rootId,
         ok: false,
         code: error instanceof ApiError ? error.code : 'delete-failed',
         message: error instanceof Error ? error.message : String(error),
       })
     }
   }
-  return { results, warnings }
+  return { results, warnings: [] }
 }
 
 /**
@@ -777,7 +953,7 @@ async function handleRequest(ctx, request, response, deleted) {
       }
       const body = await readJsonBody(request)
       const value = route === '/unarchive'
-        ? await handleUnarchive(ctx, body)
+        ? await handleUnarchive(ctx, body, deleted)
         : await handleDelete(ctx, body, deleted)
       sendJson(response, 200, { ok: true, value })
       return

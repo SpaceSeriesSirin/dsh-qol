@@ -58,7 +58,7 @@ window.__ModuleLoader__.load({
       confirmTitle: '彻底删除会话？',
       confirmBody: '将永久删除 {count} 个已归档会话：会话日志、投影缓存与工作区记录都会被移除。',
       confirmListMore: '以及另外 {count} 个会话',
-      confirmDescendants: '同时删除这些会话的 {count} 个派生会话（子代理）',
+      confirmDescendants: '同时删除这些会话的 {count} 个派生会话（子代理与侧边对话）',
       confirmIrreversible: '此操作无法撤销，也不会创建备份。',
       cancel: '取消',
       confirmDelete: '确认彻底删除',
@@ -104,7 +104,7 @@ window.__ModuleLoader__.load({
       confirmTitle: 'Delete permanently?',
       confirmBody: 'This permanently deletes {count} archived session(s): the session log, projection cache, and workspace records are removed.',
       confirmListMore: 'and {count} more session(s)',
-      confirmDescendants: 'Also delete {count} descendant subagent session(s)',
+      confirmDescendants: 'Also delete {count} descendant subagent or side-conversation session(s)',
       confirmIrreversible: 'This cannot be undone and creates no backup.',
       cancel: 'Cancel',
       confirmDelete: 'Delete permanently',
@@ -283,8 +283,12 @@ window.__ModuleLoader__.load({
     function collectDescendants(byId, roots) {
       const children = new Map()
       for (const id of Object.keys(byId)) {
-        const parentId = byId[id]?.parentId
+        const row = byId[id]
+        const parentId = row?.parentId
         if (typeof parentId !== 'string') continue
+        // DSH 0.4 permanent deletion follows only subagent and side-conversation
+        // children; ordinary forks and rewind children remain independent.
+        if (row.origin !== 'subagent' && row.origin !== 'side') continue
         const list = children.get(parentId)
         if (list === undefined) children.set(parentId, [id])
         else list.push(id)

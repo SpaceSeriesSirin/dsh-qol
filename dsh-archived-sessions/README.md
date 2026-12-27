@@ -1,12 +1,12 @@
 # dsh-archived-sessions
 
-在 DeepSeek Harness 中管理已归档会话。你可以查看已归档会话、恢复回侧边栏，或永久删除它们。
+在 DeepSeek Harness 0.4 中管理已归档会话。你可以查看已归档会话、恢复回侧边栏，或永久删除它们。
 
 ## 功能
 
 - **设置页管理**：在 **设置 → 已归档会话** 中浏览、搜索、单选或批量操作已归档会话。
 - **恢复**：将已归档会话放回侧边栏，保留会话日志和工作区归属。
-- **永久删除**：移除会话日志目录、投影缓存、工作区记录和置顶状态。删除前显示确认面板，可选同时删除派生子代理会话。
+- **永久删除**：移除会话日志目录、投影缓存、工作区记录和置顶状态。冷会话使用 DSH 0.4 自带的 `workspaceRegistry.deleteSession()`，连同派生子代理和侧边对话一起清理；删除前显示确认面板，可选是否包含派生会话。
 - **侧边栏菜单**：在会话行菜单的 **归档会话** 下方增加红色 **永久删除**。首次点击进入确认态，8 秒内再次点击才执行删除。菜单关闭、切换会话或超时会自动取消确认态。
 - **实时同步**：通过 Workspace 推送保持列表最新。页面支持跨入口删除同步和重连后的墓碑清理。
 
@@ -41,7 +41,7 @@ dsh plugin --profile <name> add dsh-archived-sessions
 
 - **不可撤销**：永久删除不创建备份。共享附件目录 `$DSH_HOME/attachments/` 不会被删除。
 - **防误删**：默认只允许删除已归档会话。侧边栏菜单传 `allowUnarchived: true`，Host 会先归档并停止活动，再执行删除。运行中的会话在设置页不可勾选或直接操作。
-- **驻留会话无需重启**：对当前进程中打开过的会话，Host 会先登记删除墓碑、取消运行中的回合、调用 `sessions.flush()` 冲净缓冲，再删除磁盘文件并广播 `api-session/removed`。内存残影由 `agent/pre-step` 和 `workspace/session-unarchiving` 拦截，下次冷启动自动清理无日志墓碑。
+- **驻留会话无需重启**：当前进程仍持有写句柄的会话改走本地兜底：先登记删除墓碑、取消运行中的回合、调用 `sessions.flush()` 冲净缓冲，再按持久化服务报告的位置删除会话目录（兼容 DSH 0.4 的 `session-<id>` 布局）和投影缓存，最后广播 `api-session/removed`。内存残影由 `agent/pre-step` 和 `workspace/session-unarchiving` 拦截，下次冷启动自动清理无日志墓碑。
 - **同源校验**：所有路由校验回环地址、`connection.trustedHosts` 与 `webApp.getAdvertisedUrl()`，拒绝跨站（`sec-fetch-site: cross-site`）和不同源请求。
 
 ## 文件结构
